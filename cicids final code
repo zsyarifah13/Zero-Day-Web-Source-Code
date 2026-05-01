@@ -1,0 +1,200 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+from sklearn.ensemble import IsolationForest, RandomForestClassifier
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import accuracy_score, precision_score, recall_score, confusion_matrix, f1_score
+from sklearn.model_selection import train_test_split
+from sklearn.feature_selection import VarianceThreshold
+import pickle
+
+# -----------------------------
+# 1. Load and Clean Dataset
+# -----------------------------
+df = pd.read_csv("cicids2017_cleaned.csv")
+
+df.columns = df.columns.str.strip()
+df.rename(columns={'Attack Type': 'Label'}, inplace=True)
+
+df = df.dropna()
+df = df.drop_duplicates()
+
+# -----------------------------
+# 2. Label Processing
+# -----------------------------
+df['Label'] = df['Label'].str.strip().str.upper()
+
+df['label_binary'] = df['Label'].apply(
+    lambda x: 0 if x == 'NORMAL TRAFFIC' else 1
+)
+
+print("\nLabel Distribution:")
+print(df['label_binary'].value_counts())
+
+# -----------------------------
+# 3. Feature Selection
+# -----------------------------
+features = df.select_dtypes(include=['float64', 'int64']).drop(columns=['label_binary'])
+
+# Remove low variance features
+selector = VarianceThreshold(threshold=0.01)
+features_var = selector.fit_transform(features)
+features_var = pd.DataFrame(features_var)
+
+# Remove highly correlated features
+corr_matrix = features_var.corr().abs()
+upper = corr_matrix.where(np.triu(np.ones(corr_matrix.shape), k=1).astype(bool))
+to_drop = [col for col in upper.columns if any(upper[col] > 0.9)]
+features_final = features_var.drop(columns=to_drop)
+
+# Scaling
+scaler = StandardScaler()
+X = scaler.fit_transform(features_final)
+y = df['label_binary']
+
+# -----------------------------
+# 4. Train-Test Split
+# -----------------------------
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.3, random_state=42, stratify=y
+)
+
+# -----------------------------
+# 5. Isolation Forest (Stage 1)
+# -----------------------------
+iso = IsolationForest(
+    n_estimators=200,
+    contamination=0.2,
+    random_state=42,
+    n_jobs=-1
+)
+
+iso.fit(X_train)
+
+# Use consistent threshold
+scores_train = iso.decision_function(X_train)
+threshold = np.percentile(scores_train, 10)
+
+scores_test = iso.decision_function(X_test)
+pred_if = (scores_test < threshold).astype(int)
+
+# -----------------------------
+# 6. Random Forest (Baseline)
+# -----------------------------
+rf = RandomForestClassifier(
+    n_estimators=100,
+    max_depth=None,
+    min_samples_split=2,
+    max_features='sqrt',
+    random_state=42,
+    criterion='gini',
+    n_jobs=-1
+)
+
+rf.fit(X_train, y_train)
+pred_rf = rf.predict(X_test)
+
+# -----------------------------
+# 7. 🔥 TRUE HYBRID MODEL
+# -----------------------------
+# Train RF ONLY on suspicious data
+pred_if_train = (scores_train < threshold).astype(int)
+
+X_suspicious = X_train[pred_if_train == 1]
+y_suspicious = y_train[pred_if_train == 1]
+
+rf_hybrid = RandomForestClassifier(
+    n_estimators=150,
+    max_depth=20,
+    random_state=42,
+    n_jobs=-1
+)
+
+if len(X_suspicious) > 0:
+    rf_hybrid.fit(X_suspicious, y_suspicious)
+
+# Hybrid prediction
+pred_hybrid = np.zeros(len(y_test))
+
+suspicious_test_idx = np.where(pred_if == 1)[0]
+
+if len(suspicious_test_idx) > 0:
+    pred_hybrid[suspicious_test_idx] = rf_hybrid.predict(
+        X_test[suspicious_test_idx]
+    )
+
+pred_hybrid = pred_hybrid.astype(int)
+
+# -----------------------------
+# 8. Evaluation Function
+# -----------------------------
+def evaluate(name, y_true, y_pred):
+    acc = accuracy_score(y_true, y_pred)
+    prec = precision_score(y_true, y_pred)
+    rec = recall_score(y_true, y_pred)
+    f1 = f1_score(y_true, y_pred)
+
+    print(f"\n{name} Performance:")
+    print(f"Accuracy : {acc:.4f}")
+    print(f"Precision: {prec:.4f}")
+    print(f"Recall   : {rec:.4f}")
+    print(f"F1 Score : {f1:.4f}")
+
+    return [acc, prec, rec, f1]
+
+# -----------------------------
+# 9. Evaluate Models
+# -----------------------------
+if_metrics = evaluate("Isolation Forest", y_test, pred_if)
+rf_metrics = evaluate("Random Forest", y_test, pred_rf)
+hybrid_metrics = evaluate("🔥 Hybrid Model", y_test, pred_hybrid)
+
+# -----------------------------
+# 10. Comparison Table
+# -----------------------------
+metrics_df = pd.DataFrame({
+    "Model": ["Isolation Forest", "Random Forest", "Hybrid"],
+    "Accuracy": [if_metrics[0], rf_metrics[0], hybrid_metrics[0]],
+    "Precision": [if_metrics[1], rf_metrics[1], hybrid_metrics[1]],
+    "Recall": [if_metrics[2], rf_metrics[2], hybrid_metrics[2]],
+    "F1 Score": [if_metrics[3], rf_metrics[3], hybrid_metrics[3]]
+})
+
+print("\nModel Comparison:")
+print(metrics_df)
+
+# -----------------------------
+# 11. Confusion Matrices
+# -----------------------------
+print("\nIsolation Forest Confusion Matrix:")
+print(confusion_matrix(y_test, pred_if))
+
+print("\nRandom Forest Confusion Matrix:")
+print(confusion_matrix(y_test, pred_rf))
+
+print("\nHybrid Confusion Matrix:")
+print(confusion_matrix(y_test, pred_hybrid))
+
+# -----------------------------
+# 12. Visualization
+# -----------------------------
+metrics_df.set_index("Model").plot(kind="bar", figsize=(8,5))
+
+plt.title("Model Performance Comparison")
+plt.ylabel("Score")
+plt.ylim(0,1)
+plt.xticks(rotation=0)
+plt.tight_layout()
+plt.savefig("Hybrid_Model_Comparison.png", dpi=300)
+plt.show()
+
+# -----------------------------
+# 13. SAVE MODELS (FOR GUI)
+# -----------------------------
+pickle.dump(iso, open("iso_model.pkl", "wb"))
+pickle.dump(rf_hybrid, open("rf_hybrid.pkl", "wb"))
+pickle.dump(scaler, open("scaler.pkl", "wb"))
+pickle.dump(threshold, open("threshold.pkl", "wb"))
+
+print("\n✅ DONE: Hybrid model implemented and saved successfully.")
